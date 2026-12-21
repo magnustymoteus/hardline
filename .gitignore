@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
+# Private source images and local ASCII grids
+*.jpg
+*.jpeg
+*.png
+src/stills/

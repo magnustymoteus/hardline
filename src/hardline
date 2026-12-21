@@ -1,0 +1,1325 @@
+#!/usr/bin/python3
+import os, sys, json, socket, time, fcntl, subprocess as sp, select, re
+from pathlib import Path
+from time import monotonic as now
+import records
+import activity_log
+import film
+from sources import scan, plain, message, claude_event, codex_events, full_reply
+
+SELF = Path(__file__).resolve()
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "hardline"
+SOCK = str(RUN / "events")
+STATE = RUN / "panel.json"
+CLASS = "hardline"
+WAKE = RUN / "redraw"
+PAUSE = RUN / "hidden"
+
+
+def send(**kw):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.05)
+            s.sendto(json.dumps(kw, ensure_ascii=False).encode(), SOCK)
+            return True
+    except OSError:
+        return False
+
+
+def ctl(*args):
+    try:
+        p = sp.run(["hyprctl", *args], capture_output=True, timeout=2, text=True)
+        if p.returncode:
+            return ""
+        return p.stdout
+    except (OSError, sp.SubprocessError):
+        return ""
+
+
+def readctl(name):
+    try:
+        return json.loads(ctl("-j", name))
+    except ValueError:
+        return []
+
+
+def ultrawide(m):
+    return not m.get("disabled") and m["height"] > 0 and m["width"] >= 2.2 * m["height"]
+
+
+def wide():
+    return any(ultrawide(m) for m in readctl("monitors"))
+
+
+def notify(message):
+    sp.Popen(["notify-send", "Hardline", message], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+
+
+def atomic(file, data):
+    temp = file.with_suffix(".tmp")
+    temp.write_text(json.dumps(data))
+    temp.replace(file)
+
+
+def quiet_workspace():
+    return bool((readctl("activewindow") or {}).get("fullscreen"))
+
+
+def foreground_dir():
+    pid = (readctl("activewindow") or {}).get("pid", 0)
+    if pid > 1:
+        try:
+            return str(Path(f"/proc/{pid}/cwd").resolve(strict=True))
+        except OSError:
+            pass
+    return str(Path.home())
+
+
+def focus_panel():
+    ctl(
+        "eval",
+        'for _,w in ipairs(hl.get_windows()) do if w.class=="hardline" and w.mapped then hl.dispatch(hl.dsp.focus({window=w})) break end end',
+    )
+
+
+def pointer_inside(region=None):
+    try:
+        box = json.loads((RUN / "geometry.json").read_text())
+        x, y = box["at"]
+        w, h = box["size"]
+        path = (
+            RUN.parent
+            / "hypr"
+            / os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+            / ".socket.sock"
+        )
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.05)
+            client.connect(str(path))
+            client.sendall(b"j/cursorpos")
+            point = json.loads(client.recv(512))
+        if region:
+            left, top, right, bottom = region
+            return (
+                left <= (point["x"] - x) / w < right
+                and top <= (point["y"] - y) / h < bottom
+            )
+        return x <= point["x"] < x + w and y <= point["y"] < y + h
+    except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError):
+        return False
+
+
+class Hub:
+    def __init__(self, persistent=False):
+        self.inbox = records.Inbox(RUN / "inbox.json" if persistent else None)
+        self.next_context = 0
+        self.batch = {}
+        self.batch_at = 0
+        self.clashes = set()
+        self.hidden = PAUSE.exists()
+        self.reader = None
+        self.hover_since = None
+        self.outside_since = None
+        self.directory = str(Path.home())
+        self.rows = {}
+        self.procs = {}
+        self.assign = {}
+        self.seen = {}
+        self.history = []
+        self.popup = None
+        self.speaker = ""
+        self.preferred = None
+        self.manual = False
+        self.until = 0.0
+        self.page = 0
+        self.kitty = None
+        self.retry = 0
+        self.last = None
+        self.seq = 0
+        self.launched = 0
+        self.errors = set()
+        self.matches = 0
+        self.heartbeat = 0
+
+    def warn(self, s):
+        if s not in self.errors:
+            print(s, flush=True)
+            self.errors.add(s)
+
+    def create(self, p, sub="", name=""):
+        key = str(p) + (":" + sub if sub else "")
+        if key not in self.rows:
+            proc = self.procs[p]
+            self.seq += 1
+            cwd = proc.get("project_dir") or proc["cwd"]
+            self.rows[key] = dict(
+                pid=p,
+                identity=f"{key}@{proc.get('start', 0)}",
+                start=proc.get("start", 0),
+                kitty_pid=records.kitty_pid(proc),
+                run_since=0,
+                progress=0,
+                sid="",
+                sub=bool(sub),
+                key=key,
+                app=proc["app"],
+                name=plain(name or proc["app"], 14),
+                project=plain(Path(cwd).name, 38),
+                cwd=cwd,
+                muted=False,
+                style=(self.seq - 1) % len(film.LANDMARKS),
+                writes={},
+                actions=[],
+                parent=str(p) if sub else "",
+                state="IDLE",
+                msg="Ready",
+                until=0,
+                at=0,
+                expire=0,
+                born=now(),
+                depart=0,
+            )
+        return self.rows[key]
+
+    def identify(self, a, sid):
+        sid = records.session_id(sid)
+        if not sid or sid == a["sid"]:
+            return
+        if a["sid"]:
+            # /new and /resume can replace the conversation without changing PID.
+            pid = a["pid"]
+            key = a["key"]
+            if self.popup and self.popup["pid"] == pid:
+                self.popup = self.reader = None
+                self.until = 0
+            if not a["sub"]:
+                self.rows = {
+                    k: v
+                    for k, v in self.rows.items()
+                    if v["pid"] != pid or not v["sub"]
+                }
+                self.seen = {k: v for k, v in self.seen.items() if k[0] != pid}
+            self.rows.pop(key)
+            fresh = self.create(pid, key.partition(":")[2])
+            a.clear()
+            a.update(fresh)
+            self.rows[key] = a
+        a.update(
+            sid=sid,
+            identity=sid if not a["sub"] else sid + ":" + a["key"].partition(":")[2],
+        )
+        a["name"] = self.inbox.names.get(a["identity"], a["name"])
+        a["style"] = self.inbox.styles.get(a["identity"], a["style"]) % len(
+            film.LANDMARKS
+        )
+        self.inbox.remember(a)
+
+    def event(self, a, state, msg, quiet=False):
+        t = now()
+        if state in ("WORK", "SPEAK"):
+            if not a["run_since"]:
+                a["run_since"] = t
+            a["progress"] = t
+        elif state in ("IDLE", "DONE", "ERROR"):
+            a["run_since"] = 0
+        a.update(
+            depart=0,
+            state=state,
+            msg=message(msg),
+            expire=t + 6 if a["sub"] and state in ("DONE", "ERROR", "IDLE") else 0,
+        )
+        a["question"] = state == "INPUT" or (
+            state in ("SPEAK", "DONE")
+            and str(msg).rstrip(" *\n_").endswith(("?", "？"))
+        )
+        if not quiet:
+            a["actions"] = (
+                [[time.time(), state, message(msg, 110), "", ""]] + a["actions"]
+            )[:64]
+        if state in ("SPEAK", "INPUT", "DONE", "ERROR"):
+            a["last_msg"] = message(msg, 32000)
+        if (
+            not quiet
+            or state == "INPUT"
+            or (a["identity"] in self.inbox.pending and state not in ("ERROR", "INPUT"))
+        ):
+            self.inbox.event(dict(a, state="INPUT") if a["question"] else a)
+        if quiet:
+            return
+        if (
+            self.popup
+            and self.popup["key"] == a["key"]
+            and self.popup.get("question")
+            and state in ("WORK", "IDLE", "SPEAK")
+        ):
+            self.until = 0
+        a["at"] = t
+        if state in ("WORK", "IDLE"):
+            a["until"] = 0
+        if state == "IDLE":
+            return
+        important = state in ("SPEAK", "DONE", "ERROR", "INPUT")
+        current = self.rows.get(self.speaker)
+        if not important and current and current["until"] > t:
+            return
+        self.speaker = a["key"]
+        a["until"] = t + min(6, 1.8 + len(msg) / 45) if important else 0
+        if important:
+            item = {
+                k: a[k]
+                for k in ("key", "identity", "name", "project", "msg", "state", "at")
+            }
+            self.history = ([item] + self.history)[:24]
+            if (
+                self.manual
+                or a["muted"]
+                or (
+                    not a["question"]
+                    and state in ("SPEAK", "DONE")
+                    and quiet_workspace()
+                )
+            ):
+                return
+            if t - self.batch_at > 2.5 or not self.popup or self.until <= t:
+                self.batch = {}
+            self.batch_at = t
+            self.batch[a["key"]] = a["name"]
+            if self.popup:
+                self.popup["group"] = len(self.batch)
+            # Snapshot the reply so a subsequent tool event cannot replace its text.
+            if (
+                self.popup
+                and self.until > t
+                and self.popup["key"] != a["key"]
+                and (
+                    3
+                    if self.popup.get("question")
+                    else {"ERROR": 2, "DONE": 1}.get(self.popup["state"], 0)
+                )
+                > (3 if a["question"] else {"ERROR": 2, "DONE": 1}.get(state, 0))
+            ):
+                return
+            self.popup = dict(a, born=t, msg=message(msg, 32000), group=len(self.batch))
+            self.until = (
+                t + 12
+                if a["question"]
+                else t + {"ERROR": 8}.get(state, min(7, 4 + len(msg) / 40))
+            )
+
+            if (
+                not self.ready()
+                and state in ("DONE", "ERROR")
+                and not a["sub"]
+                and self.kitty
+                and self.kitty.poll() is not None
+            ):
+                notify(a["name"] + " · " + state)
+
+    def sample(self):
+        found = scan()
+        for pid, old in self.procs.items():
+            if pid not in found or found[pid]["start"] != old["start"]:
+                for a in self.rows.values():
+                    if a["pid"] == pid:
+                        a.update(
+                            depart=now(), expire=now() + 1.3, until=0, state="EXIT"
+                        )
+                if pid in found:
+                    self.rows = {k: a for k, a in self.rows.items() if a["pid"] != pid}
+                self.assign.pop(pid, None)
+                self.seen = {k: v for k, v in self.seen.items() if k[0] != pid}
+        self.procs = found
+        for pid in sorted(found):
+            self.create(pid)
+        try:
+            events = codex_events(found, self.assign, {s for _, s in self.seen})
+            self.matches = len(self.assign)
+            for pid, proc in found.items():
+                row = self.rows[str(pid)]
+                if proc["app"] == "CODEX" and row["sid"] and pid not in self.assign:
+                    # Do not keep displaying another process's thread if it moves.
+                    self.rows = {k: v for k, v in self.rows.items() if v["pid"] != pid}
+                    self.seen = {k: v for k, v in self.seen.items() if k[0] != pid}
+                    if self.popup and self.popup["pid"] == pid:
+                        self.popup = self.reader = None
+                        self.until = 0
+                    row = self.create(pid)
+                cwd = proc.get("project_dir") or proc["cwd"]
+                row.update(cwd=cwd, project=plain(Path(cwd).name, 38))
+            live = {(pid, sid) for pid, sid, *_ in events}
+            for row in self.rows.values():
+                if (
+                    row["app"] == "CODEX"
+                    and row["sub"]
+                    and not row["expire"]
+                    and (row["pid"], row["sid"]) not in live
+                ):
+                    row.update(depart=now(), expire=now() + 1.3, until=0, state="EXIT")
+                    self.seen.pop((row["pid"], row["sid"]), None)
+            for p, sid, parent, role, marker, state, desc, stamp in events:
+                k = (p, sid)
+                if self.seen.get(k) == marker:
+                    continue
+                quiet = k not in self.seen and stamp < time.time() - 7
+                a = self.create(p, sid if parent else "", role)
+                self.identify(a, sid)
+                self.seen[k] = marker
+                if parent:
+                    a["parent"] = (
+                        str(p) if parent == self.assign.get(p) else f"{p}:{parent}"
+                    )
+                a["writes"] = activity_log.recent_writes(a)
+                if state in ("SPEAK", "DONE"):
+                    desc = full_reply(sid, marker, desc)
+                self.event(a, state, desc, quiet)
+        except Exception as e:
+            self.warn("Codex read: " + type(e).__name__ + " " + str(e)[:90])
+
+    def ready(self):
+        try:
+            return bool(
+                self.kitty
+                and self.kitty.poll() is None
+                and time.time() - (RUN / "live").stat().st_mtime < 3
+            )
+        except OSError:
+            return False
+
+    def start(self):
+        if now() < self.retry:
+            return
+        self.retry = now() + 10
+        # Hand off the heartbeat without a gap while the popup maps.
+        (RUN / "live").touch()
+        self.kitty = sp.Popen(
+            [
+                "kitty",
+                "--config",
+                "NONE",
+                "--class",
+                CLASS,
+                "--title",
+                "Hardline",
+                "-o",
+                "font_family=monospace",
+                "-o",
+                "font_size=4.0",
+                "-o",
+                "resize_debounce_time=0.005 0.015",
+                "-o",
+                "modify_font=cell_height -2px",
+                "-o",
+                "background=#040b09",
+                "-o",
+                "background_opacity=0.0",
+                "-o",
+                "transparent_background_colors=#040c0a@0.84",
+                "-o",
+                "foreground=#75efab",
+                "-o",
+                "hide_window_decorations=yes",
+                "-o",
+                "window_padding_width=2",
+                "-o",
+                "remember_window_size=no",
+                "-o",
+                "initial_window_width=100c",
+                "-o",
+                "initial_window_height=19c",
+                "-o",
+                "confirm_os_window_close=0",
+                "-o",
+                "scrollback_lines=0",
+                "-o",
+                "enable_audio_bell=no",
+                "-e",
+                str(SELF),
+                "ui",
+                str(os.getpid()),
+            ],
+            stdin=sp.DEVNULL,
+        )
+        self.launched = now()
+
+    def close(self, idle=False):
+        self.reader = self.hover_since = self.outside_since = None
+        if self.kitty and self.kitty.poll() is None:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as wake:
+                    wake.settimeout(0.05)
+                    wake.sendto(b"fade", str(WAKE))
+                self.kitty.wait(timeout=0.85)
+            except (OSError, sp.TimeoutExpired):
+                self.kitty.terminate()
+                try:
+                    self.kitty.wait(timeout=2)
+                except sp.TimeoutExpired:
+                    pass
+        self.kitty = None
+        self.last = None
+        self.retry = 0
+        (RUN / "keys.json").unlink(missing_ok=True)
+        for f in (STATE,) if idle else (STATE, RUN / "live", RUN / "tracked.json"):
+            f.unlink(missing_ok=True)
+
+    def focus(self, key):
+        row = self.rows.get(key)
+        if not row or row["pid"] not in self.procs:
+            return
+        candidates = self.procs[row["pid"]]["ancestors"]
+        wins = [
+            w
+            for w in readctl("clients")
+            if w.get("mapped") and w.get("pid") in candidates
+        ]
+        if not wins:
+            notify("No matching terminal window found.")
+            return
+        win = min(wins, key=lambda w: candidates.index(w["pid"]))
+        addr = win["address"]
+        if re.fullmatch("0x[0-9a-fA-F]+", addr):
+            ctl("eval", f'hl.dispatch(hl.dsp.focus({{window="address:{addr}"}}))')
+
+    def hide(self):
+        PAUSE.touch()
+        self.hidden = True
+        self.close()
+        self.rows.clear()
+        self.assign.clear()
+        self.procs.clear()
+        self.seen.clear()
+        self.matches = 0
+        self.page = 0
+        self.history = []
+        self.popup = None
+        self.speaker = ""
+        self.preferred = None
+        self.manual = False
+        self.until = 0
+        self.heartbeat = 0
+
+    def handle(self, d):
+        op = d.get("op")
+        if op in ("toggle", "open", "page") and not self.manual:
+            popup = self.reader or self.popup
+            self.preferred = (
+                popup["key"] if popup and (self.reader or self.until > now()) else None
+            )
+        if op in ("toggle", "open", "dismiss", "focus", "hide", "visibility", "page"):
+            self.reader = self.hover_since = self.outside_since = None
+        if (
+            op == "toggle"
+            and self.manual
+            and self.kitty
+            and (readctl("activewindow") or {}).get("class") != CLASS
+        ):
+            focus_panel()
+            return
+        if op == "toggle" and not self.manual:
+            self.directory = foreground_dir()
+        if op == "portrait" and d.get("key") in self.rows:
+            a = self.rows[d["key"]]
+            a["style"] = (a["style"] + 1) % len(film.LANDMARKS)
+            self.inbox.styles[a["identity"]] = a["style"]
+            self.inbox.save()
+        if op == "ack":
+            self.inbox.ack(d.get("identity"))
+        if op == "rename" and d.get("key") in self.rows:
+            a = self.rows[d["key"]]
+            label = plain(d.get("name", ""), 14)
+            if label and a["identity"] == d.get("identity"):
+                a["name"] = label
+                self.inbox.names[a["identity"]] = label
+                self.inbox.remember(a)
+                self.inbox.save()
+        if op == "mute" and d.get("key") in self.rows:
+            a = self.rows[d["key"]]
+            a["muted"] = not a["muted"]
+            if self.popup and self.popup["key"] == a["key"]:
+                self.until = 0
+        if self.hidden:
+            if op in ("toggle", "visibility", "connect"):
+                PAUSE.unlink(missing_ok=True)
+                self.hidden = False
+                self.sample()
+                self.manual = op == "toggle"
+                if not self.rows and not self.manual:
+                    notify("Hardline enabled. Waiting for an agent.")
+            return
+        if op in ("visibility", "hide"):
+            self.hide()
+            return
+        if op == "toggle":
+            self.manual = not self.manual
+            self.until = 0
+            self.page = 0
+        if op == "replay":
+            if self.popup:
+                self.popup["replay"] = now()
+            for a in self.rows.values():
+                if not a["depart"]:
+                    a["replay"] = now()
+        if op == "open":
+            self.manual = True
+        if op == "dismiss":
+            self.manual = False
+            self.until = 0
+        if op == "page":
+            self.manual = True
+            self.page = (self.page + int(d["step"])) % max(1, (len(self.rows) + 7) // 8)
+        if op == "focus":
+            self.focus(d.get("key"))
+            if not self.manual:
+                self.until = 0
+        if op == "event":
+            p = d["pid"]
+            if p not in self.procs:
+                self.sample()
+            if p in self.procs and self.procs[p]["app"] == "CLAUDE":
+                a = self.create(p, d.get("sub", ""), d["name"] if d.get("sub") else "")
+                self.identify(a, d.get("sid"))
+                if d.get("transcript"):
+                    a["transcript"] = d["transcript"]
+                if d.get("file"):
+                    path = activity_log.path_for(a, d["file"])
+                    if path:
+                        stamp = time.time()
+                        a["writes"] = {
+                            p: t for p, t in a["writes"].items() if t > stamp - 120
+                        }
+                        a["writes"][path] = stamp
+                if d.get("task"):
+                    a["task"] = message(d["task"], 160)
+                if d["state"] in ("WORK", "DONE", "INPUT", "ERROR", "SPEAK", "IDLE"):
+                    self.event(a, d["state"], d["msg"])
+
+    def hover(self, t):
+        if self.manual or not self.popup or not self.kitty or not self.ready():
+            self.hover_since = self.outside_since = None
+            self.reader = None
+            return
+        if pointer_inside():
+            self.outside_since = None
+            if not self.reader and not pointer_inside((0.34, 0.23, 0.98, 0.82)):
+                self.hover_since = None
+                if self.until > t:
+                    self.until = max(self.until, t + 0.55)
+                return
+            if self.hover_since is None:
+                self.hover_since = t
+            if not self.reader and self.until > t:
+                self.until = max(self.until, t + 0.55)
+                if t - self.hover_since >= 0.32:
+                    self.reader = dict(self.popup)
+        else:
+            self.hover_since = None
+            if self.reader:
+                if self.outside_since is None:
+                    self.outside_since = t
+                if t - self.outside_since >= 0.20:
+                    if self.reader["born"] == self.popup["born"]:
+                        self.until = t + 1.15
+                    self.reader = None
+                    self.outside_since = None
+
+    def publish(self):
+        if self.hidden:
+            return
+        if self.kitty and self.kitty.poll() == 0:
+            # Honor a normal terminal close instead of respawning immediately.
+            self.hide()
+            return
+        t = now()
+        for a in self.rows.values():
+            if a["expire"] and not a["depart"] and a["expire"] <= t:
+                a.update(depart=t, expire=t + 1.3)
+        self.rows = {
+            k: a for k, a in self.rows.items() if not a["depart"] or a["expire"] > t
+        }
+        active = activity_log.overlaps(self.rows.values())
+        new = set(active) - self.clashes
+        self.clashes = set(active)
+        if new and not self.manual and not self.reader and not self.popup:
+            path = sorted(new)[0]
+            owner = next(
+                (self.rows[k] for k in active[path] if not self.rows[k]["muted"]), None
+            )
+            if owner and not quiet_workspace():
+                self.popup = dict(
+                    owner,
+                    state="ERROR",
+                    question=False,
+                    msg="Multiple agents touched "
+                    + Path(path).name
+                    + ". Open X to inspect.",
+                    born=t,
+                    at=t,
+                    until=0,
+                )
+                self.until = t + 7
+        self.hover(t)
+        if not self.rows and not self.manual and not self.reader:
+            if self.kitty or self.heartbeat:
+                self.close()
+                self.heartbeat = 0
+            self.popup = None
+            self.manual = False
+            self.until = 0
+            self.speaker = ""
+            return
+        if not self.manual and not self.reader and (self.until <= t or not self.popup):
+            if self.kitty:
+                self.close(idle=True)
+                self.heartbeat = 0
+            self.popup = None
+        # While idle the watcher owns completion alerts without an open terminal.
+        if t >= self.heartbeat:
+            self.heartbeat = t + 1.5
+            if not self.kitty:
+                (RUN / "live").touch()
+            atomic(
+                RUN / "tracked.json",
+                {
+                    str(p): r["app"]
+                    for p, r in self.procs.items()
+                    if p in self.assign
+                    or r["app"] == "CLAUDE"
+                    and self.rows[str(p)]["at"] > 0
+                },
+            )
+
+        if not self.manual and not self.popup:
+            return
+        speaker = self.rows.get(self.speaker)
+        parents = [a for a in self.rows.values() if not a["sub"]]
+        parents.sort(
+            key=lambda a: (a["pid"] == (speaker or {}).get("pid"), a["at"]),
+            reverse=True,
+        )
+        agents = []
+        for a in parents:
+            agents.append(a)
+            agents.extend(
+                v for v in self.rows.values() if v["sub"] and v["pid"] == a["pid"]
+            )
+        self.page = max(0, min(self.page, (len(agents) - 1) // 8))
+        if self.manual and t >= self.next_context:
+            self.next_context = t + 5
+            for row in agents:
+                row["context"] = records.context(row)
+        conflicts = active
+        waiting = sum(
+            not a["depart"]
+            and self.inbox.pending.get(a["identity"], {}).get("state") == "INPUT"
+            for a in agents
+        )
+        data = dict(
+            waiting=waiting,
+            conflicts=conflicts if self.manual else {},
+            overlap=len(conflicts),
+            pending=sorted(
+                self.inbox.pending.values(),
+                key=lambda e: (e["state"] != "INPUT", -e["at"]),
+            )
+            if self.manual
+            else [],
+            recent=self.inbox.recent if self.manual else [],
+            agents=agents if self.manual else [self.reader or self.popup],
+            reader=bool(self.reader),
+            popup=not self.manual,
+            preferred=self.preferred if self.manual else None,
+            speaker=self.speaker if self.manual else (self.reader or self.popup)["key"],
+            page=self.page,
+            expanded=self.manual,
+            dashboard=self.manual,
+            directory=self.directory if self.manual else "",
+            history=self.history if self.manual else [],
+        )
+        encoded = json.dumps(data)
+        if encoded != self.last:
+            atomic(STATE, dict(data, published=now()))
+            # State is already committed. A datagram wakes the renderer immediately.
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as wake:
+                    wake.setblocking(False)
+                    wake.sendto(b"!", str(WAKE))
+            except OSError:
+                pass
+            self.last = encoded
+        if self.kitty is None or self.kitty.poll() is not None:
+            self.start()
+
+
+def version():
+    return str(max(p.stat().st_mtime_ns for p in (SELF, *SELF.parent.glob("*.py"))))
+
+
+def daemon():
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = (RUN / "lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        # A profile reload also picks up changes to the renderer or adapter.
+        if (RUN / "version").exists() and (RUN / "version").read_text() == version():
+            return
+        if not send(op="stop"):
+            return
+        for _ in range(40):
+            time.sleep(0.1)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+        else:
+            return
+    (RUN / "version").write_text(version())
+    if not wide():
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        Path(SOCK).unlink(missing_ok=True)
+        s.bind(SOCK)
+        hub = Hub(persistent=True)
+        next_scan = check = report = 0
+        miss = 0
+        try:
+            while True:
+                t = now()
+                if t >= check:
+                    miss = 0 if wide() else miss + 1
+                    if miss >= 2:
+                        break
+                    check = t + 12
+                if t >= next_scan:
+                    if not hub.hidden:
+                        hub.sample()
+                    next_scan = t + (1.15 if hub.procs else 3)
+                hub.publish()
+                if t >= report:
+                    atomic(
+                        RUN / "health.json",
+                        dict(
+                            sessions=len(hub.procs),
+                            codex_matched=hub.matches,
+                            display=hub.ready(),
+                            hidden=hub.hidden,
+                            errors=list(hub.errors),
+                        ),
+                    )
+                    report = t + 4
+                if select.select(
+                    [s],
+                    [],
+                    [],
+                    max(
+                        0,
+                        min(
+                            next_scan,
+                            check,
+                            t + (0.12 if hub.popup and not hub.manual else 0.8),
+                        )
+                        - now(),
+                    ),
+                )[0]:
+                    try:
+                        d = json.loads(s.recv(180000))
+                        if d["op"] == "stop":
+                            break
+                        hub.handle(d)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+        finally:
+            hub.close()
+            for f in [Path(SOCK), RUN / "health.json"]:
+                f.unlink(missing_ok=True)
+
+
+def size_window(cols, rows):
+    import struct, termios
+
+    r, c, x, y = struct.unpack("HHHH", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+    if not c or not r:
+        return
+    cw = round(x / c) if x else 7
+    ch = round(y / r) if y else 14
+    w, h = cw * cols + 6, ch * rows + 6
+    top = 16 + next(
+        (m["reserved"][1] for m in readctl("monitors") if ultrawide(m)),
+        54,
+    )
+    script = """for _,w in ipairs(hl.get_windows()) do
+    if w.class=='hardline' and w.mapped and w.monitor then
+    local m=w.monitor
+    hl.dispatch(hl.dsp.window.resize({window=w,x=%d,y=%d,relative=false}))
+    hl.dispatch(hl.dsp.window.move({window=w,x=m.x + math.floor(m.width/m.scale)-%d,y=m.y + %d,relative=false}))
+    end end""" % (w, h, w + 16, top)
+    result = ctl("eval", script)
+    if "error" in result.lower():
+        print(result[:160], file=sys.stderr)
+    return w, h
+
+
+def report_geometry(w, h):
+    for client in readctl("clients"):
+        if client.get("class") == CLASS:
+            atomic(
+                RUN / "geometry.json",
+                dict(
+                    at=client.get("at"),
+                    size=client.get("size"),
+                    target=[w, h],
+                    pinned=client.get("pinned"),
+                ),
+            )
+    return w, h
+
+
+def dispatch_verified(snapshot, op, text=""):
+    """Read the latest published state for each recipient, even within a batch."""
+    import bridge
+
+    try:
+        agents = json.loads(STATE.read_text())["agents"]
+        current = next((a for a in agents if records.same_target(a, snapshot)), None)
+    except (OSError, ValueError, TypeError, KeyError):
+        return "Session unavailable"
+    if not current:
+        return "Session changed"
+    return bridge.request(current, op, readctl, ctl, text)
+
+
+def ui():
+    import tty, termios, face, reply, panel
+
+    parent = int(sys.argv[2])
+    wake = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    WAKE.unlink(missing_ok=True)
+    wake.bind(str(WAKE))
+    wake.setblocking(False)
+    old = termios.tcgetattr(0)
+    tty.setraw(0)
+    focused = False
+    out = sys.stdout.write
+    out("\033[?1049h\033[?25l\033[?7l\033[?1000h\033[?1006h\033[?2004h\033[?1004h")
+    sys.stdout.flush()
+    lastsize = None
+    lastframe = None
+    keyboard_status = None
+    previous = None
+    scene = None
+    canvas = None
+    switching = 0.0
+    animated = False
+    lastlive = 0
+    laststamp = None
+    lastcells = None
+    geometry = None
+    data = None
+    draft = None
+    controls = None
+    try:
+        while Path(f"/proc/{parent}").exists() and STATE.exists():
+            stamp = STATE.stat().st_mtime_ns
+            changed = stamp != laststamp
+            if changed:
+                old_data = data
+                data = json.loads(STATE.read_text())
+                if (
+                    old_data
+                    and data.get("reader")
+                    and old_data.get("reader")
+                    and data["agents"][0]["born"] == old_data["agents"][0]["born"]
+                ):
+                    data["offset"] = old_data.get("offset", 0)
+                laststamp = stamp
+            t = now()
+            if t - lastlive > 1:
+                (RUN / "live").touch()
+                lastlive = t
+            target = (100, 19) if draft else face.dimensions(data)
+            if controls and not draft and data.get("dashboard"):
+                controls.focused = focused
+                controls.sync(data)
+                region = (
+                    (0.01, 0.04, 0.99, 0.96)
+                    if controls.reading
+                    else (0.32, 0.09, 0.99, 0.59)
+                )
+                controls.hover(pointer_inside(region), t)
+            view = (
+                "draft"
+                if draft
+                else "reader"
+                if data.get("reader")
+                else "popup"
+                if data.get("popup")
+                else "text"
+                if controls and controls.reading
+                else "panel"
+            )
+            if view != scene:
+                previous = canvas
+                scene = view
+                switching = t if previous else 0
+            phase = (t - switching) / 0.24 if previous else 1.0
+            if phase >= 1:
+                previous = None
+            size = (
+                (max(target[0], previous.w), max(target[1], previous.h))
+                if previous
+                else target
+            )
+            if size != lastsize:
+                first = lastsize is None
+                if first:
+                    # Only startup needs to wait for Hyprland to map this window.
+                    deadline = now() + 0.5
+                    while now() < deadline and not any(
+                        w.get("class") == CLASS and w.get("mapped")
+                        for w in readctl("clients")
+                    ):
+                        time.sleep(0.012)
+                geometry = size_window(*size)
+                lastsize = size
+                deadline = now() + 0.11
+                while now() < deadline:
+                    current = os.get_terminal_size(1)
+                    if all(
+                        want <= actual <= want + 1
+                        for actual, want in zip(current, size)
+                    ):
+                        break
+                    time.sleep(0.003)
+                if first:
+                    entered = now()
+                    for a in data["agents"]:
+                        a["born"] = entered
+                lastframe = None
+            if data.get("dashboard") and controls is None:
+                controls = panel.Controls()
+                controls.selected = data.get("preferred")
+                controls.sync(data)
+                controls.dispatch = dispatch_verified
+                focus_panel()
+                focused = (readctl("activewindow") or {}).get("class") == CLASS
+            if not data.get("dashboard"):
+                controls = None
+            cols, rows = os.get_terminal_size(1)
+            if (cols, rows) != lastcells:
+                lastcells = (cols, rows)
+                lastframe = None
+            if controls and not draft:
+                controls.focused = focused
+                controls.sync(data)
+            intro = min(1.0, (now() - entered) / 0.52)
+            moving = (
+                previous is not None
+                or intro < 1
+                or any(
+                    a["until"] > t
+                    or max(a["born"], a.get("replay", 0)) + 2.5 > t
+                    or a["depart"]
+                    for a in data["agents"]
+                )
+            )
+            if (
+                lastframe is None
+                or changed
+                or moving
+                or animated
+                or controls is not None
+                or data["agents"]
+            ):
+                area = min(cols, target[0]), min(rows, target[1])
+                canvas = (
+                    draft.draw(*area)
+                    if draft
+                    else face.draw(data, *area, controls=controls)
+                )
+                if controls:
+                    state = (
+                        focused,
+                        controls.selected,
+                        controls.menu,
+                        controls.history,
+                        bool(controls.reading),
+                    )
+                    if state != keyboard_status:
+                        keyboard_status = state
+                        atomic(
+                            RUN / "keys.json",
+                            dict(
+                                focused=focused,
+                                index=next(
+                                    (
+                                        i + 1
+                                        for i, a in enumerate(controls.agents)
+                                        if a["key"] == controls.selected
+                                    ),
+                                    0,
+                                ),
+                                menu=controls.menu,
+                                reading=bool(controls.reading),
+                            ),
+                        )
+                if previous:
+                    frame = face.transition(previous, canvas, phase).show()
+                    intro = 1
+                    entered = now() - 1
+                else:
+                    frame = canvas.show(intro)
+            if frame != lastframe:
+                if lastframe is None:
+                    out("\033[2J")
+                out(frame)
+                sys.stdout.flush()
+                lastframe = frame
+                if geometry:
+                    atomic(
+                        RUN / "cells.json",
+                        dict(
+                            actual=[cols, rows],
+                            target=size,
+                            redraw_ms=round((now() - data["published"]) * 1000),
+                        ),
+                    )
+                    report_geometry(*geometry)
+                    geometry = None
+            animated = moving
+            idle_delay = 0.4
+            if controls and not draft:
+                idle_delay = (
+                    0.13
+                    if controls.current and controls.current["state"] == "WORK"
+                    else 0.18
+                )
+            ready = select.select(
+                [0, wake],
+                [],
+                [],
+                0.023
+                if previous
+                else 0.045
+                if intro < 1
+                else 0.10
+                if animated
+                else idle_delay,
+            )[0]
+            if wake in ready:
+                try:
+                    while True:
+                        if wake.recv(64) == b"fade":
+                            begin = now()
+                            while True:
+                                progress = min(1.0, (now() - begin) / 0.42)
+                                out(canvas.show(progress, leaving=True))
+                                sys.stdout.flush()
+                                if progress >= 1:
+                                    return
+                                time.sleep(0.035)
+                except BlockingIOError:
+                    pass
+            if 0 in ready:
+                keys = os.read(0, 512)
+                if not keys:
+                    break
+                for flag in re.findall(rb"\033\[([IO])", keys):
+                    focused = flag == b"I"
+                    lastframe = None
+                keys = re.sub(rb"\033\[[IO]", b"", keys)
+                if not keys:
+                    continue
+                if draft:
+                    action = draft.feed(keys)
+                    if action == "copy":
+                        result = dispatch_verified(draft.target, "reply", draft.text)
+                        if result == "ok":
+                            send(op="dismiss")
+                            draft = None
+                        else:
+                            draft.error = result
+                    elif (
+                        keys == b"\x19"
+                        and not draft.pasting
+                        and not draft.overflow
+                        and draft.text
+                        and draft.copy()
+                    ):
+                        if any(
+                            records.same_target(a, draft.target) for a in data["agents"]
+                        ):
+                            send(op="focus", key=draft.target["key"])
+                        send(op="dismiss")
+                        draft = None
+                    elif action == "cancel":
+                        draft = None
+                        send(op="dismiss")
+                    lastframe = None
+                    continue
+
+                if controls and controls.menu:
+                    if re.match(rb"\x1b\[<0;1(5[4-9]|6[0-4]);[1-3]M", keys):
+                        controls.menu = None
+                        lastframe = None
+                        continue
+                    if controls.menu in ("a", "g", "resume") and keys.startswith(
+                        b"\x1b[<"
+                    ):
+                        for button in re.findall(rb"\x1b\[<(64|65);\d+;\d+M", keys):
+                            controls.menu_key(
+                                b"j" if button == b"65" else b"k", data, send
+                            )
+                    else:
+                        controls.menu_key(keys, data, send)
+                    lastframe = None
+                    continue
+                if controls and controls.new is not None:
+                    controls.new_key(keys, send)
+                    lastframe = None
+                    continue
+                if controls:
+                    action = {
+                        b"\t": "next",
+                        b"\x1b[B": "next",
+                        b"\x1b[A": "prev",
+                        b"\x1b[Z": "prev",
+                        b"\r": "open",
+                        b"\x1b": "esc",
+                    }.get(keys)
+                    if keys.lower() in (
+                        b"l",
+                        b"t",
+                        b"x",
+                        b"d",
+                        b"o",
+                        b"f",
+                        b"p",
+                        b"?",
+                        b"n",
+                        b"h",
+                        b"m",
+                        b"c",
+                        b"r",
+                        b"a",
+                        b"g",
+                        b"v",
+                        b"b",
+                        b"j",
+                        b"k",
+                    ):
+                        action = keys.decode().lower()
+                    if action:
+                        draft = controls.action(action, data, send)
+                        lastframe = None
+                        continue
+
+                def compose(snapshot):
+                    send(op="open")
+                    focus_panel()
+                    return reply.Draft(snapshot)
+
+                if keys in (b"r", b"R"):
+                    draft = compose(data)
+                    lastframe = None
+                    continue
+                if keys in (b"q", b"\x03"):
+                    send(op="hide")
+                if keys == b"\033":
+                    send(op="dismiss")
+                for k, x, y in re.findall(rb"\033\[<(\d+);(\d+);(\d+)M", keys):
+                    k, x, y = int(k), int(x) - 1, int(y) - 1
+                    if k in (64, 65):
+                        if data.get("reader"):
+                            total = face.reader_rows(data)
+                            step = 3 if k == 65 else -3
+                            data["offset"] = max(
+                                0,
+                                min(
+                                    total - (target[1] - 6) // 2,
+                                    data.get("offset", 0) + step,
+                                ),
+                            )
+                            lastframe = None
+                        elif controls and controls.reading:
+                            controls.scroll(1 if k == 65 else -1)
+                        elif controls and controls.history is not None:
+                            controls.action("j" if k == 65 else "k", data, send)
+                        elif controls:
+                            controls.action("next" if k == 65 else "prev", data, send)
+                        else:
+                            send(op="page", step=1 if k == 65 else -1)
+                    if k in (2, 6):
+                        send(op="replay")
+                    if k == 0:
+                        if controls and not focused:
+                            focus_panel()
+                        hit = next(
+                            (
+                                key
+                                for left, top, right, bottom, key in canvas.hits
+                                if left <= x <= right and top <= y <= bottom
+                            ),
+                            None,
+                        )
+                        if controls and hit and hit.startswith("cmd:"):
+                            draft = controls.action(hit[4:], data, send)
+                        elif controls and hit and hit.startswith("select:"):
+                            controls.selected = hit[7:]
+                        elif hit == "reply":
+                            draft = compose(data)
+                            lastframe = None
+                        elif hit in ("hide", "dismiss"):
+                            send(op=hit)
+                        elif hit and hit != "expand":
+                            send(op="focus", key=hit)
+                        elif not controls:
+                            send(op="toggle")
+    except FileNotFoundError:
+        pass
+    finally:
+        wake.close()
+        out("\033[?1004l\033[?2004l\033[?1006l\033[?1000l\033[?7h\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+
+
+def main():
+    os.umask(0o077)
+    op = sys.argv[1] if len(sys.argv) > 1 else "--help"
+    if op in ("--help", "help", "-h"):
+        print("HARDLINE   toggle | status | connect | disconnect")
+        return
+    if op == "disconnect":
+        op = "hide"
+    if op == "hook":
+        if not PAUSE.exists() and Path(SOCK).exists():
+            try:
+                evt = claude_event(json.load(sys.stdin))
+                if evt:
+                    send(**evt)
+            except Exception:
+                pass
+    elif op == "wide":
+        daemon()
+    elif op == "ui":
+        ui()
+    elif op == "laptop":
+        send(op="stop")
+    elif op in ("toggle", "visibility", "hide", "connect"):
+        if not send(op=op):
+            notify("Hardline is offline.")
+    elif op == "status":
+        health = RUN / "health.json"
+        try:
+            print(
+                health.read_text()
+                if time.time() - health.stat().st_mtime < 15
+                else "Offline"
+            )
+        except OSError:
+            print("Offline")
+
+
+if __name__ == "__main__":
+    main()

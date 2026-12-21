@@ -1,0 +1,883 @@
+#!/usr/bin/python3
+import time, os, runpy, tempfile, sys
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace as Obj
+
+
+base = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(base))
+import face, sources
+
+hub = runpy.run_path(str(base / "hardline"))["Hub"]()
+hub.hidden = False  # Test independently of the desktop visibility preference.
+root = Obj()
+hub.procs = {7: dict(app="CLAUDE", cwd="/tmp/demo", pid=7, ancestors=[7], start=1)}
+a = hub.create(7)
+t = time.monotonic()
+a.update(born=t)
+
+
+def frame(rows, ts, expanded=False):
+    data = dict(
+        agents=rows,
+        speaker="7",
+        expanded=expanded,
+        history=[],
+        page=0,
+    )
+    return face.draw(data, *face.dimensions(data), now=ts)
+
+
+def density(c):
+    return sum(k != " " for row in c.buf for k, _ in row)
+
+
+still = frame([a], t + 2)
+assert (still.w, still.h) == (82, 49)
+assert density(frame([a], t)) < density(frame([a], t + 0.55)) < density(still)
+a["depart"] = t + 2
+assert (
+    density(frame([a], t + 2.01))
+    > density(frame([a], t + 2.6))
+    > density(frame([a], t + 3.3))
+)
+a.update(depart=0, replay=t + 3)
+assert density(frame([a], t + 4.1)) < density(frame([a], t + 5.4))
+for i in range(14):
+    hub.handle(
+        dict(
+            op="event", pid=7, sub=f"a{i}", name="REVIEW", state="WORK", msg="Checking"
+        )
+    )
+rows = list(hub.rows.values())
+panel = frame(rows, t + 6)
+assert panel.w == 152 and len(panel.hits) == 6 and panel.hits[-1][-1] == "expand"
+assert len(frame(rows, t + 6, True).hits) == 12
+hub.handle(dict(op="page", step=1))
+assert hub.manual and hub.page == 1
+hub.handle(dict(op="dismiss"))
+assert not hub.manual
+with patch.object(sources, "parent_app", return_value=7):
+    action = sources.claude_event(
+        dict(
+            hook_event_name="SubagentStop",
+            agent_id="a0",
+            agent_type="REVIEW",
+            last_assistant_message="ok\x1b[2J",
+        )
+    )
+    assert "\x1b" not in action["msg"]
+    hub.handle(action)
+    assert hub.rows["7:a0"]["expire"] and hub.until > time.monotonic()
+    assert (
+        sources.claude_event(
+            dict(hook_event_name="Notification", notification_type="permission_prompt")
+        )["state"]
+        == "INPUT"
+    )
+with patch.dict(hub.sample.__globals__, scan=lambda: {}):
+    hub.sample()
+    assert all(r["depart"] for r in hub.rows.values())
+with patch.dict(hub.publish.__globals__, now=lambda: t + 100):
+    hub.publish()
+    assert not hub.rows
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "hardline"
+    path.mkdir()
+    (path / "live").touch()
+    (path / "tracked.json").write_text('{"7":"CODEX"}')
+    hook = runpy.run_path(str(base.parent / "integrations/notifications.py"))
+    cmd = Obj(title="Agent turn complete", body="", channel_id=42)
+    win = Obj(child=Obj(foreground_processes=[{"pid": 7}]))
+    with (
+        patch.dict(os.environ, XDG_RUNTIME_DIR=tmp),
+        patch.dict(
+            sys.modules,
+            {
+                "kitty.fast_data_types": Obj(
+                    get_boss=lambda: Obj(window_id_map={42: win})
+                )
+            },
+        ),
+    ):
+        assert hook["main"](cmd)
+        cmd.title = "Approval required"
+        assert not hook["main"](cmd)
+        cmd.title = "Agent turn complete"
+        (path / "live").unlink()
+        assert not hook["main"](cmd)
+print(
+    "Hardline: six portrait sizes/styles, mouth poses, entry/exit/replay, overflow, Claude events, cleanup and alert fallback passed"
+)
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "hidden"
+    with (
+        patch.dict(hub.handle.__globals__, PAUSE=path),
+        patch.object(hub, "close") as close,
+        patch.object(hub, "sample") as sample,
+        patch.object(hub, "start") as start,
+        patch.dict(hub.handle.__globals__, notify=lambda msg: None),
+    ):
+        hub.handle({"op": "hide"})
+        hub.publish()
+        assert hub.hidden and path.exists() and not hub.rows
+        close.assert_called_once()
+        start.assert_not_called()
+        hub.handle({"op": "visibility"})
+        assert not hub.hidden and not path.exists()
+        sample.assert_called_once()
+print("Hide, stay hidden, and restore passed")
+
+import film
+
+for small in (False, True):
+    for index in range(len(film.LANDMARKS)):
+        grid = film.still(index, small)
+        assert len(grid) == (17 if small else 44)
+        assert len(grid[0]) == (32 if small else 80)
+        assert len({k for row in grid for k, _ in row}) >= 10
+data = dict(agents=[a], speaker=a["key"], page=0, expanded=False, history=[])
+a.update(born=t, at=t, until=t + 3, replay=t)
+
+
+def pixels(ts):
+    return face.draw(data, *face.dimensions(data), now=ts).buf[2:46]
+
+
+assert pixels(t) != pixels(t + 0.45) != pixels(t + 5)
+for index in range(len(film.LANDMARKS)):
+    for small in (False, True):
+        base_grid = film.still(index, small)
+        a.update(style=index, until=0, replay=0, depart=0, born=t)
+        idle = {film.portrait(a, small, t + j * 0.4) for j in range(14)}
+        assert len(idle) >= 5
+        a.update(until=t + 3, msg="Talking")
+        mouth = (
+            int((film.LANDMARKS[index][1] + 0.5) * len(base_grid) / 44)
+            if film.has_grid(index, small)
+            else len(base_grid) // 2
+        )
+        assert (
+            len({film.portrait(a, small, t + j * 0.1)[mouth] for j in range(10)}) >= 3
+        )
+        data["agents"] = [dict(a, key="lead"), a] if small else [a]
+        x, y = (83, 14) if small else (1, 2)
+        for event in ("born", "depart", "replay"):
+            a.update(born=t - 5, depart=0, replay=0, until=0)
+            a[event] = t
+            for j in range(1, 12):
+                canvas = face.draw(data, *face.dimensions(data), now=t + j * 0.1)
+                for r, row in enumerate(base_grid):
+                    for col, (_, v) in enumerate(row):
+                        if not v:
+                            assert canvas.buf[y + r][x + col][0] == " ", (
+                                index,
+                                small,
+                                r,
+                                col,
+                            )
+print("Idle, speech and masked transitions passed for all six slots")
+
+import json
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    state = path / "panel.json"
+    h = type(hub)()
+    h.hidden = False
+    h.procs = {7: dict(app="CODEX", cwd="/tmp")}
+    h.assign[7] = "test"
+    a = h.create(7)
+    with (
+        patch.dict(
+            h.publish.__globals__,
+            RUN=path,
+            STATE=state,
+            WAKE=path / "wake",
+            now=lambda: t,
+            quiet_workspace=lambda: False,
+            foreground_dir=lambda: tmp,
+        ),
+        patch.object(h, "start") as launch,
+    ):
+        h.event(a, "WORK", "Reading")
+        h.publish()
+        launch.assert_not_called()
+        assert (path / "live").exists() and not state.exists()
+        h.event(a, "SPEAK", "Here is the result")
+        h.event(a, "WORK", "More tools")
+        h.publish()
+        launch.assert_called_once()
+        data = json.loads(state.read_text())
+        assert data["popup"] and data["agents"][0]["msg"] == "Here is the result"
+        assert face.dimensions(data) == (100, 19)
+        assert face.draw(data, 100, 19, t + 2).hits[0][-1] == "dismiss"
+        h.kitty = Obj(
+            poll=lambda: None, terminate=lambda: None, wait=lambda timeout: None
+        )
+        t += 9
+        h.publish()
+        assert not state.exists() and not h.kitty and h.rows
+        h.event(a, "INPUT", "Please confirm")
+        assert h.until == t + 12
+        h.event(a, "WORK", "Resuming")
+        h.publish()
+        assert not state.exists()
+        h.event(a, "DONE", "Done")
+        h.handle(dict(op="toggle"))
+        h.publish()
+        assert json.loads(state.read_text())["expanded"]
+        h.handle(dict(op="toggle"))
+        assert not h.manual and not h.until
+print("Silent tracking, popup timing, input resolution and manual panel passed")
+
+for obj in (data, json.loads(json.dumps(dict(data, popup=False, expanded=True)))):
+    canvas = face.draw(obj, *face.dimensions(obj), now=t + 2)
+    mid = canvas.show(0.5, True)
+    assert mid != canvas.show() and "\033]66;" in mid
+    end = canvas.show(1, True)
+    assert "\033]66;" not in end and "48;2;" not in end and "38;5;" not in end
+    assert end.replace("\033[H", "").replace("\033[0m", "").strip() == ""
+print("Popup and full-panel frame transitions clear to transparent")
+
+import captions, reply
+
+msg = sources.message(
+    "> **“Quoted”**\n\n- `inline`\n- [docs](https://example.org)\n\n3. *third*"
+)
+styled = captions.lines(msg, 30, 4)
+assert ["".join(k for k, c in row) for row in styled] == [
+    "│ “Quoted”",
+    "• inline",
+    "• docs",
+    "3. third",
+]
+assert styled[0][2][1] == captions.STRONG and styled[1][2][1] == captions.CODE
+assert styled[2][2][1] == captions.LINK
+assert "\x1b" not in repr(captions.lines("&#27;[2J", 30, 4))
+assert all(len(row) <= 30 for row in captions.lines("a" * 500, 30, 4))
+draft = reply.Draft(data)
+target = draft.target["key"]
+data["speaker"] = "other"
+assert draft.target["key"] == target
+assert draft.feed(b"\x1b[200~hello\r") is None
+assert draft.feed(b"there\x1b[201~") is None
+assert draft.text == "hello there"
+draft.feed(b"\x7f")
+draft.feed("é".encode())
+assert draft.text == "hello theré"
+assert draft.feed(b"\r") == "copy"
+with patch.object(reply.subprocess, "run") as copy:
+    assert draft.copy()
+    assert (
+        copy.call_args.args[0] == ["wl-copy"]
+        and copy.call_args.kwargs["input"] == draft.text.encode()
+    )
+assert draft.feed(b"\x1b") == "cancel"
+assert draft.draw(100, 19).show()
+print("Markdown excerpts, reply targeting, paste handling and simulated copy passed")
+
+import panel
+
+ctrl = panel.Controls()
+calls = []
+
+
+def dispatch(**kw):
+    calls.append(kw)
+
+
+test = dict(
+    data,
+    agents=[],
+    history=[],
+    dashboard=True,
+    popup=False,
+    expanded=True,
+    directory="/tmp",
+)
+
+
+def render():
+    return face.draw(test, *face.dimensions(test), now=t, controls=ctrl)
+
+
+assert render().w == 164
+ctrl.action("n", test, dispatch)
+assert ctrl.path.text == "/tmp"
+with (
+    patch.object(panel.sp, "Popen") as start,
+    patch.object(panel.os, "access", return_value=True),
+):
+    for key, app in ((b"1", "codex"), (b"2", "claude")):
+        ctrl.action("n", test, dispatch)
+        ctrl.new_key(key, dispatch)
+        ctrl.new_key(b"\r", dispatch)
+        args = start.call_args.args[0]
+        assert args[:4] == ["kitty", "--directory", "/tmp", "-e"] and args[-1].endswith(
+            "/" + app
+        )
+h = type(hub)()
+h.hidden = False
+h.procs = {7: dict(app="CODEX", cwd="/tmp"), 8: dict(app="CLAUDE", cwd="/tmp")}
+a, b = h.create(7), h.create(8)
+with patch.dict(h.event.__globals__, quiet_workspace=lambda: True):
+    h.event(a, "DONE", "silent")
+    assert not h.popup and h.history
+    h.event(b, "INPUT", "Please confirm")
+    assert h.popup["key"] == "8"
+with patch.dict(h.event.__globals__, quiet_workspace=lambda: False):
+    h.event(a, "DONE", "ok")
+    assert h.popup["key"] == "8"
+    h.handle(dict(op="mute", key="8"))
+    h.event(a, "SPEAK", "test")
+    h.event(b, "ERROR", "muted")
+    assert h.popup["key"] == "7"
+    h.handle(dict(op="mute", key="8"))
+    h.event(b, "INPUT", "test")
+test.update(agents=[a, b], history=h.history)
+assert render().show() and ctrl.current["key"] == "8"
+ctrl.action("next", test, dispatch)
+assert render().show() and ctrl.current["key"] == "7"
+assert ctrl.action("r", test, dispatch).target["key"] == "7"
+ctrl.action("h", test, dispatch)
+ctrl.action("next", test, dispatch)
+assert ctrl.history == 1 and render().show()
+with patch.object(panel.sp, "run") as copy:
+    ctrl.action("c", test, dispatch)
+    assert copy.call_args.kwargs["input"] == h.history[1]["msg"].encode()
+ctrl.action("esc", test, dispatch)
+for i in range(3):
+    assert len(film.still(i, "medium")) == 26
+    a.update(style=i, state="WORK", msg="Using Read")
+    assert render().show()
+    assert panel.activity(a).startswith("Reading")
+if film.has_grid(2, False):
+    assert all(any(v for k, v in row[23:29]) for row in film.still(2, False)[29:33])
+print(
+    "Panel, simulated CLI launches, priority, history, copy, mute, quiet mode and portrait checks passed"
+)
+
+# Simulate dwell, a competing update, scrolling to the last line and leave.
+h = type(hub)()
+h.hidden = False
+h.procs = {7: dict(app="CODEX", cwd="/tmp")}
+a = h.create(7)
+h.kitty = Obj(poll=lambda: None)
+long_text = (
+    "\n".join(f"row {i} " + ("a" * 36) for i in range(110)) + "\nLast message line"
+)
+with (
+    patch.dict(
+        h.event.__globals__,
+        quiet_workspace=lambda: False,
+        pointer_inside=lambda *args: True,
+        now=lambda: t,
+    ),
+    patch.object(h, "ready", return_value=True),
+):
+    h.event(a, "DONE", long_text)
+    h.hover(t)
+    h.hover(t + 0.2)
+    assert h.reader is None
+    h.hover(t + 0.4)
+    assert h.reader["msg"] == long_text and len(h.history[0]["msg"]) == 760
+    scroll = dict(data, popup=True, reader=True, agents=[h.reader], speaker=a["key"])
+    assert face.dimensions(scroll) == (168, 49)
+    scroll["offset"] = face.reader_rows(scroll) - 20
+    assert "Last message line" in face.draw(scroll, 168, 49, t + 1).show()
+    t += 10
+    h.hover(t)
+    assert h.reader
+    h.event(a, "DONE", "another reply")
+    assert h.reader["msg"] == long_text
+    with patch.dict(h.event.__globals__, pointer_inside=lambda *args: False):
+        h.hover(t)
+        h.hover(t + 0.3)
+        assert not h.reader and h.popup["msg"] == "another reply"
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    (path / "tracked.json").write_text("{}")
+    with (
+        patch.dict(h.close.__globals__, RUN=path, STATE=path / "panel.json"),
+        patch.object(h, "kitty", None),
+    ):
+        h.close(idle=True)
+        assert (path / "tracked.json").exists()
+print("Hover hold, full message scroll, leave and notification handoff passed")
+
+# Compare against the same idle portrait, excluding caption and roster cells.
+assert len(film.LANDMARKS) == 6
+for style in range(6):
+    row = dict(
+        a, style=style, state="WORK", born=t - 10, at=t, until=0, depart=0, replay=0
+    )
+    board = dict(test, agents=[row])
+
+    def sample_portrait(agent, ts, board=board):
+        c = face.draw(
+            dict(board, agents=[agent]), 164, 46, ts, controls=panel.Controls()
+        )
+        return [(k, color) for line in c.buf[1:27] for k, color in line[1:51]]
+
+    for msg in (
+        "Running a command",
+        "Using Read",
+        "Editing files",
+        "Coordinating agents",
+        "Working",
+    ):
+        row["msg"] = msg
+        changes = []
+        for delta in (0.15, 0.45, 0.85):
+            before = sample_portrait(dict(row, state="SPEAK"), t + delta)
+            after = sample_portrait(row, t + delta)
+            assert all(
+                (old[0] == " ") == (new[0] == " ") for old, new in zip(before, after)
+            )
+            changes.append(
+                [i for i, (old, new) in enumerate(zip(before, after)) if old != new]
+            )
+        assert any(changes) and changes[0] != changes[2], msg
+ctrl = panel.Controls()
+row.update(last_msg=long_text)
+ctrl.sync(board)
+ctrl.hover(True, t)
+ctrl.hover(True, t + 0.5)
+assert (
+    ctrl.reading and "row 0" in face.draw(board, 164, 46, t + 1, controls=ctrl).show()
+)
+ctrl.scroll(500)
+assert "Last message line" in face.draw(board, 164, 46, t + 2, controls=ctrl).show()
+ctrl.hover(False, t + 3)
+assert not ctrl.reading and not ctrl.offset
+print("Portrait-only activity motion and expanded panel hover reader passed")
+
+import bridge, records
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "inbox.json"
+    h = type(hub)()
+    h.hidden = False
+    h.inbox = records.Inbox(path)
+    h.procs = {
+        7: dict(app="CODEX", cwd="/tmp", start=1),
+        8: dict(app="CLAUDE", cwd="/tmp", start=2),
+    }
+    a = h.create(7)
+    b = h.create(8)
+    sid = "12345678-0000-0000-0000-123456789abc"
+    h.identify(a, sid)
+    h.event(a, "INPUT", "Please check")
+    h.event(b, "ERROR", "Failed")
+    assert h.popup["group"] == 2 and h.popup["state"] == "INPUT"
+    assert (
+        len(records.Inbox(path).pending) == 2 and "Please check" not in path.read_text()
+    )
+    h.event(a, "WORK", "Running a command")
+    assert len(records.Inbox(path).pending) == 1
+    h.handle(dict(op="ack", identity=b["identity"]))
+    assert not records.Inbox(path).pending
+    h.handle(dict(op="rename", identity=sid, key=a["key"], name="Test"))
+    assert records.Inbox(path).names[sid] == "Test"
+    assert h.inbox.recent[0]["sid"] == sid
+    with (
+        patch.object(panel.sp, "Popen") as start,
+        patch.object(panel.os, "access", return_value=True),
+    ):
+        panel.launch("codex", tmp, sid)
+        assert start.call_args.args[0][-2:] == ["resume", sid]
+        panel.launch("claude", tmp, sid)
+        assert start.call_args.args[0][-2:] == ["--resume", sid]
+    payload = dict(board, agents=[a, b], recent=h.inbox.recent, pending=[])
+    ctrl = panel.Controls()
+    ctrl.selected = a["key"]
+    for key in ("?", "a", "g"):
+        ctrl.action(key, payload, dispatch)
+        assert face.draw(payload, 164, 46, controls=ctrl).show()
+        ctrl.menu_key(b"\x1b", payload, dispatch)
+    with (
+        patch.object(
+            records,
+            "conversation",
+            return_value=[
+                dict(
+                    name="Test",
+                    key="7",
+                    project="example",
+                    state="REPLY",
+                    msg="```py\nprint(1)\n```",
+                )
+            ],
+        ),
+        patch.object(panel.sp, "run") as copy,
+    ):
+        ctrl.action("v", payload, dispatch)
+        ctrl.action("b", payload, dispatch)
+        assert copy.call_args.kwargs["input"] == b"print(1)\n"
+    ctrl.action("esc", payload, dispatch)
+    actions = []
+    ctrl.dispatch = lambda a, op: actions.append(op) or "ok"
+    ctrl.action("g", payload, dispatch)
+    ctrl.menu_key(b"j", payload, dispatch)
+    ctrl.menu_key(b"\r", payload, dispatch)
+    assert not actions
+    ctrl.menu_key(b"y", payload, dispatch)
+    assert actions == ["interrupt"]
+    log = Path(tmp) / "usage.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 10000,
+                        "last_token_usage": {"total_tokens": 2500},
+                    },
+                }
+            }
+        )
+    )
+    assert records.measure(log, 1, 1) == 75
+    screen = Obj(
+        in_bracketed_paste_mode=True, cursor=Obj(x=2, y=1), line=lambda y: "› "
+    )
+    writes = []
+    win = Obj(
+        destroyed=False,
+        child=Obj(foreground_processes=[{"pid": 7}], child_fd=3),
+        screen=screen,
+        paste_text=writes.append,
+        write_to_child=writes.append,
+    )
+    boss = Obj(window_id_map={1: win})
+    req = dict(pid=7, op="reply", time=time.monotonic(), text="check this")
+    with (
+        patch.object(bridge, "valid_process", return_value=True),
+        patch.object(os, "tcgetpgrp", return_value=7),
+        patch.object(os, "getpgid", return_value=7),
+    ):
+        assert bridge.deliver(boss, req) == "ok" and writes == ["check this", b"\r"]
+        screen.line = lambda y: "› Approve"
+        assert bridge.deliver(boss, req) != "ok"
+        win.child.foreground_processes = [{"pid": 8}]
+        assert bridge.deliver(boss, req) != "ok" and len(writes) == 2
+print(
+    "Inbox recovery, grouping, management, prompt protection, context and code browsing passed"
+)
+
+# Expanded reader uses all message columns and no clickable or portrait layers.
+small = face.draw(dict(scroll, reader=False), 100, 19, t)
+large = face.draw(scroll, 168, 49, t)
+assert not large.hits and not any(
+    isinstance(c, tuple) for row in large.buf for _, c in row
+)
+assert all("Reply" not in label for _, _, label, _ in large.labels)
+for first, second in ((small, large), (large, small), (small, render())):
+    frames = []
+    for phase in (0, 0.1, 0.3, 0.5, 0.75, 0.9, 1):
+        mixed = face.transition(first, second, phase)
+        assert all(
+            0 <= x and x + 2 * len(s) <= mixed.w and 0 <= y < mixed.h - 1
+            for x, y, s, _ in mixed.labels
+        )
+        frames.append(mixed.show())
+    assert len(set(frames)) == 7
+    end = face.transition(first, second, 1)
+    assert all(
+        row[-second.w :] == expected for row, expected in zip(end.buf, second.buf)
+    )
+    assert all(c is None for row in end.buf for _, c in row[: end.w - second.w])
+print("Text-only reader and right-anchored expand/collapse frames passed")
+
+import activity_log, mission
+import sqlite3
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "thread_history_1.sqlite"
+    db = sqlite3.connect(path)
+    db.execute(
+        "create table thread_items(thread_id,rollout_ordinal,created_at_ms,started_at_ms,completed_at_ms,item_type,item_json)"
+    )
+
+    def add_event(n, kind, info):
+        db.execute(
+            "insert into thread_items values(?,?,?,?,?,?,?)",
+            (sid, n, time.time() * 1000, None, None, kind, json.dumps(info)),
+        )
+
+    add_event(1, "userMessage", dict(content=[dict(type="text", text="Improve theme")]))
+    add_event(
+        2,
+        "fileChange",
+        dict(
+            changes=[
+                dict(
+                    path="app.py",
+                    kind=dict(type="update"),
+                    diff="@@ example\n-old\n+new",
+                )
+            ],
+            status="completed",
+        ),
+    )
+    add_event(3, "reasoning", dict(text="not for display"))
+    add_event(
+        4,
+        "commandExecution",
+        dict(
+            command="echo PRIVATE_ARG",
+            aggregatedOutput="PRIVATE_OUTPUT",
+            exitCode=0,
+            status="completed",
+        ),
+    )
+    db.commit()
+    db.close()
+    h = type(hub)()
+    h.hidden = False
+    h.procs = {
+        7: dict(app="CODEX", cwd=tmp, start=1),
+        8: dict(app="CLAUDE", cwd=tmp, start=2),
+    }
+    a = h.create(7)
+    b = h.create(8)
+    sub = h.create(7, "test", "worker")
+    h.identify(a, sid)
+    with (
+        patch.object(sources, "CODEX", Path(tmp)),
+        patch.dict(h.event.__globals__, quiet_workspace=lambda: False),
+    ):
+        h.event(a, "DONE", "Which theme?")
+        h.event(b, "INPUT", "Please choose")
+        assert len(h.inbox.pending) == 2 and a["question"]
+        notice = face.draw(
+            dict(
+                data, agents=[a], speaker=a["key"], waiting=2, reader=False, popup=True
+            ),
+            100,
+            19,
+        )
+        assert any("2 WAITING" in item[2] for item in notice.labels)
+        rows = activity_log.events(a)
+        assert len(rows) == 3 and "+new" in rows[1][4] and "PRIVATE" not in repr(rows)
+        a["writes"] = activity_log.recent_writes(a)
+        b["writes"] = {str(Path(tmp) / "app.py"): time.time()}
+        assert len(activity_log.overlaps([a, b])) == 1 and not activity_log.overlaps(
+            [a, b], time.time() + 125
+        )
+        assert mission.tree([a, b, sub])[1] == (sub, 1)
+        payload = dict(
+            board,
+            agents=[a, b, sub],
+            conflicts=activity_log.overlaps([a, b]),
+            overlap=1,
+        )
+        ctrl = panel.Controls()
+        ctrl.selected = a["key"]
+        for key in ("l", "x", "t", "d"):
+            ctrl.action(key, payload, dispatch)
+            c = face.draw(payload, 164, 46, controls=ctrl)
+            assert c.show()
+            if key == "d":
+                assert any("+new" in row[0] for row in ctrl.view.rows)
+            ctrl.menu_key(b"\x1b", payload, dispatch)
+        a["state"] = b["state"] = "IDLE"
+        calls = []
+        ctrl.dispatch = lambda agent, op, text: (
+            calls.append((agent["key"], text)) or "ok"
+        )
+        ctrl.action("o", payload, dispatch)
+        for key in [b" ", b"j", b" ", b"\r", b"test message", b"\r"]:
+            ctrl.menu_key(key, payload, dispatch)
+        assert not calls and ctrl.view.phase == "review"
+        ctrl.menu_key(b"y", payload, dispatch)
+        assert len(calls) == 2
+        ctrl.menu_key(b"y", payload, dispatch)
+        assert len(calls) == 2
+        ctrl.menu_key(b"\x1b", payload, dispatch)
+        ctrl.action("f", payload, dispatch)
+        ctrl.menu_key(b"\r", payload, dispatch)
+        assert "Improve theme" in ctrl.view.editor.text
+        ctrl.menu_key(b"\r", payload, dispatch)
+        b["start"] += 1
+        ctrl.menu_key(b"y", payload, dispatch)
+        assert len(calls) == 2 and ctrl.view.results[0][1] == "Target changed"
+        for i in range(len(film.LANDMARKS)):
+            for small in (False, True, "medium"):
+                assert film.pose_grid(i, small, 2, 0) != film.pose_grid(i, small, 2, 3)
+            h.handle(dict(op="portrait", key=a["key"]))
+        assert a["style"] == 0
+print(
+    "Mission views, patch attribution, question counts, overlap expiry, review gate and six display slots passed"
+)
+
+# Regression cases for mixed terminals, stale review snapshots and malformed state.
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    inbox = path / "inbox.json"
+    inbox.write_text(
+        json.dumps(
+            dict(pending={"a": {}}, recent=[None], names=[], styles={"s": "bad"})
+        )
+    )
+    box = records.Inbox(inbox)
+    assert not any([box.pending, box.recent, box.names, box.styles])
+    other = "12345678-0000-0000-0000-123456789abd"
+    with sqlite3.connect(path / "logs_2.sqlite") as db:
+        db.execute(
+            "create table logs(id integer primary key, process_uuid,ts,ts_nanos,thread_id,target)"
+        )
+        db.executemany(
+            "insert into logs values(NULL,?,?,0,NULL,'codex_tui::app::agent_message_consolidation')",
+            [("pid:7:example", 500), ("pid:8:example", 504)],
+        )
+    db.close()
+    with sqlite3.connect(path / "thread_history_1.sqlite") as history:
+        history.execute(
+            "create table thread_items(thread_id,completed_at_ms,item_type)"
+        )
+        history.executemany(
+            "insert into thread_items values(?,?,'agentMessage')",
+            [(sid, 499995), (other, 503999)],
+        )
+        roots = [dict(pid=7, when=495), dict(pid=8, when=496)]
+        with patch.object(sources, "CODEX", path):
+            hits = sources.tui_matches(roots, history, {sid, other})
+            assert hits[7][0] == sid and hits[8][0] == other
+            history.execute(
+                "insert into thread_items values(?,500010,'agentMessage')", (other,)
+            )
+            roots[1]["when"] = 510
+            assert not sources.tui_matches(roots, history, {sid, other})
+    history.close()
+
+    env = runpy.run_path(str(base / "hardline"))
+    h = env["Hub"]()
+    h.manual = True
+    h.procs = {
+        7: dict(app="CODEX", cwd=tmp, start=1),
+        8: dict(app="CLAUDE", cwd=tmp, start=2),
+    }
+    a, b = h.create(7), h.create(8)
+    h.identify(a, sid)
+    h.event(a, "DONE", "Will that work?")
+    h.event(b, "ERROR", "Example")
+    data = dict(test, agents=[a, b], history=h.history)
+    ctrl = panel.Controls()
+    ctrl.sync(data)
+    assert ctrl.current == a
+    ctrl.action("h", data, dispatch)
+    h.event(b, "DONE", "New message")
+    data["history"] = h.history
+    ctrl.sync(data)
+    assert ctrl.entries[0]["msg"] == "Example"
+    ctrl.action("next", data, dispatch)
+    old = dict(a)
+    h.identify(a, other)
+    assert "last_msg" not in a and not a["actions"] and not a["writes"]
+    assert ctrl.action("r", data, dispatch) is None and ctrl.note == "Session closed"
+    state = path / "panel.json"
+    state.write_text(json.dumps(data))
+    verify = env["dispatch_verified"]
+    with (
+        patch.dict(verify.__globals__, STATE=state),
+        patch.object(bridge, "request", return_value="ok") as deliver,
+    ):
+        assert verify(old, "reply", "test") == "Session changed"
+        assert verify(dict(b, start=0), "interrupt") == "Session changed"
+        deliver.assert_not_called()
+        assert verify(a, "reply", "test") == "ok"
+        deliver.assert_called_once()
+    with patch.object(sources, "parent_app", return_value=8):
+        item = sources.claude_event(
+            dict(
+                hook_event_name="PreToolUse",
+                tool_name="AskUserQuestion",
+                tool_input={"questions": [{"question": "One?"}, {"question": "Two?"}]},
+            )
+        )
+        assert item["state"] == "INPUT" and item["msg"] == "One?\nTwo?"
+    assert "SECRET" not in activity_log.command("cat <<EOF\nSECRET value\nEOF")
+    for n in range(2, 6):
+        draft = reply.Draft(dict(data, speaker="7"))
+        start, end = b"\x1b[200~", b"\x1b[201~"
+        for chunk in (
+            start[:n],
+            start[n:] + b"test",
+            b"\r",
+            b"paste" + end[:n],
+            end[n:],
+        ):
+            assert draft.feed(chunk) is None
+        assert draft.text == "test paste" and not draft.pasting
+        draft.feed(b"x" * 1001)
+        assert draft.overflow and draft.feed(b"\r") is None
+        draft.feed(b"\x15")
+        assert not draft.text and not draft.overflow
+    assert len(captions.lines("```\na\n\nb\n```", 30, 10)) == 3
+print(
+    "Session correlation, stale targets, history, Claude questions and split pastes passed"
+)
+
+# Run the real renderer loop without a live terminal or compositor. Popup R opens
+# a draft before dashboard state arrives. That frame used to crash the UI.
+import io, select, tty, termios
+
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp)
+    state = path / "panel.json"
+    h = env["Hub"]()
+    h.procs = {7: dict(app="CODEX", cwd=tmp, start=1)}
+    a = h.create(7)
+    a.update(msg="A reply", state="DONE")
+    frame_data = dict(
+        test,
+        agents=[a],
+        speaker="7",
+        dashboard=False,
+        popup=True,
+        published=time.monotonic(),
+    )
+    state.write_text(json.dumps(frame_data))
+    keys = iter([b"r", b"sample", b"\x1b", b""])
+    sent = []
+
+    def fake_send(**kw):
+        sent.append(kw["op"])
+        if kw["op"] == "open":
+            frame_data.update(dashboard=True, popup=False, expanded=True)
+            env["atomic"](state, frame_data)
+
+    ui = env["ui"]
+    with (
+        patch.dict(
+            ui.__globals__,
+            RUN=path,
+            WAKE=path / "wake",
+            STATE=state,
+            send=fake_send,
+            focus_panel=lambda: None,
+            readctl=lambda name: (
+                [{"class": "hardline", "mapped": True}] if name == "clients" else {}
+            ),
+            pointer_inside=lambda *a: False,
+            size_window=lambda *a: None,
+        ),
+        patch.object(sys, "argv", ["hardline", "ui", str(os.getpid())]),
+        patch.object(sys, "stdout", io.StringIO()),
+        patch.object(tty, "setraw"),
+        patch.object(termios, "tcgetattr"),
+        patch.object(termios, "tcsetattr"),
+        patch.object(os, "get_terminal_size", return_value=os.terminal_size((100, 19))),
+        patch.object(os, "read", side_effect=lambda *a: next(keys)),
+        patch.object(select, "select", return_value=([0], [], [])),
+        patch.object(bridge, "request") as delivery,
+    ):
+        ui()
+        assert sent == ["open", "dismiss"]
+        delivery.assert_not_called()
+        assert (path / "keys.json").exists()
+print("Popup to reply to dashboard transition and cancellation passed")
