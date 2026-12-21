@@ -1,12 +1,12 @@
-# Hardline
+# ![Hardline](docs/hardline.png)
 
 A Matrix-inspired terminal overlay for **Codex CLI** and **Claude Code** on Hyprland.
 
 Hardline stays hidden while agents work. When one replies or needs input, a small notification appears in the top-right corner. Hover to read the full message, or open the panel to inspect a session, review changes, and hand work to another agent.
 
-![Hardline switches from a green Codex test result to an amber Claude question with an ASCII scramble](docs/alerts.gif)
+![Hardline switches from a green Codex test result to an amber Claude question with an ASCII scramble](docs/alerts-hd.gif)
 
-*Demo sessions with [optional ASCII portraits](integrations/#ascii-portraits). The default display uses an animated signal.*
+*Demo sessions rendered with [optional ASCII portraits](integrations/#ascii-portraits) at 80 × 44 characters for this preview. The default display uses an animated signal.*
 
 <details>
 <summary>Explore the dashboard, agent tree, and live diff</summary>
